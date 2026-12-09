@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod audio;
 mod backup;
 mod console_tls;
 mod crypto;
 mod discovery;
 mod idrac;
 mod ikvm;
+mod nanokvm;
 mod proxmox;
 mod relay;
 mod secrets;
@@ -15,7 +18,7 @@ mod vnc;
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -64,6 +67,13 @@ struct AppState {
     relays: Mutex<HashMap<String, relay::Relay>>,
     /// Proxmox login tickets.
     pve_sessions: Arc<proxmox::Sessions>,
+    /// NanoKVM login formats by web UI build (see nanokvm.rs).
+    nanokvm_formats: nanokvm::Formats,
+    /// NanoKVM Go devices among those whose console was opened (they get native audio on Linux).
+    nanokvm_go: Mutex<HashSet<String>>,
+    /// Audio passthrough of open NanoKVM Go consoles (see audio.rs).
+    #[cfg(target_os = "linux")]
+    audio: audio::Sessions,
     /// Names of Proxmox guests from the last listing, by console id (for window titles).
     guest_names: Mutex<HashMap<String, String>>,
     bounds: Mutex<ConsoleBounds>,
@@ -228,6 +238,25 @@ const NANOKVM_JUDGE: &str = r#"function (res) {
       return reasons[String(code)] || ('the NanoKVM answered: ' + ((res.j && res.j.msg) || ('HTTP ' + res.status)));
     }"#;
 
+/// NanoKVM Go: as above, plus its two-factor and rate-limit replies.
+const NANOKVM_GO_JUDGE: &str = r#"function (res) {
+      var code = res.j && typeof res.j.code === 'number' ? res.j.code : null;
+      var data = (res.j && res.j.data) || {};
+      if (data.rateLimited) {
+        return 'the NanoKVM is refusing logins for now after too many attempts' +
+          (data.retryAfter ? ' (try again in ' + data.retryAfter + ' s)' : '');
+      }
+      if (res.ok && code === 0 && data.requires2FA) return 'two-factor authentication is on for this account';
+      if (res.ok && code === 0) return null;
+      if (code === -2) return 'the saved username or password is wrong';
+      return 'the NanoKVM answered: ' + ((res.j && res.j.msg) || ('HTTP ' + res.status));
+    }"#;
+
+/// NanoKVM Go: its page counts as logged in only with this marker cookie, which its own login
+/// form sets in JavaScript (the session cookie itself is HttpOnly).
+const NANOKVM_GO_AFTER_LOGIN: &str = "document.cookie = 'nano-kvm-auth=1; path=/; max-age=2592000; samesite=strict' + \
+    (location.protocol === 'https:' ? '; secure' : '');";
+
 const PIKVM_JUDGE: &str = r#"function (res) {
       if (res.ok) return null;
       if (res.status === 403) return 'the saved username or password is wrong (two-factor codes are not supported)';
@@ -236,14 +265,16 @@ const PIKVM_JUDGE: &str = r#"function (res) {
 
 /// Script injected into a console webview: logs in once per webview, from the device's own origin,
 /// so the session cookie lands in the webview's cookie jar exactly as with a manual login.
-fn autologin_script(d: &Device) -> Option<String> {
+/// `format`: what the NanoKVM's login expects (see nanokvm.rs); unused for PiKVM.
+fn autologin_script(d: &Device, format: nanokvm::PasswordFormat) -> Option<String> {
     if !d.auto_login || d.username.is_empty() || d.password.is_empty() {
         return None;
     }
     let origin = serde_json::to_string(&d.url).ok()?;
+    let mut on_success = "";
     let (content_type, body, judge, after, product) = match d.kind {
         // NanoKVM: JSON body, password encrypted the way its web UI does it.
-        DeviceKind::Nanokvm => (
+        DeviceKind::Nanokvm if format == nanokvm::PasswordFormat::Encrypted => (
             "application/json",
             serde_json::to_string(&serde_json::json!({
                 "username": d.username,
@@ -254,6 +285,17 @@ fn autologin_script(d: &Device) -> Option<String> {
             "/",
             "NanoKVM",
         ),
+        // NanoKVM Go: JSON body with the password as typed (it only serves HTTPS).
+        DeviceKind::Nanokvm => {
+            on_success = NANOKVM_GO_AFTER_LOGIN;
+            (
+                "application/json",
+                serde_json::to_string(&serde_json::json!({ "username": d.username, "password": d.password })).ok()?,
+                NANOKVM_GO_JUDGE,
+                "/",
+                "NanoKVM",
+            )
+        }
         // PiKVM: form body (https://docs.pikvm.org/api/#authentication), then its KVM page.
         DeviceKind::Pikvm => (
             "application/x-www-form-urlencoded",
@@ -284,7 +326,7 @@ fn autologin_script(d: &Device) -> Option<String> {
     }})
     .then(function (res) {{
       var reason = judge(res);
-      if (reason === null) {{ location.replace(location.origin + {after}); return; }}
+      if (reason === null) {{ {on_success} location.replace(location.origin + {after}); return; }}
       fail(reason);
     }})
     .catch(function (e) {{ fail('the login request failed (' + e + ')'); }});
@@ -301,7 +343,7 @@ fn autologin_script(d: &Device) -> Option<String> {
       var text = document.createElement('span');
       text.style.flex = '1';
       text.textContent = 'NanoKVM Control could not log in automatically: ' + reason +
-        '. Log in below, or fix the saved credentials with Edit on the device card.';
+        '. Log in below, or fix the saved credentials with the gear button on the device card.';
       var close = document.createElement('button');
       close.textContent = 'Dismiss';
       close.style.cssText = 'font:inherit;color:#fff;background:transparent;border:1px solid rgba(255,255,255,.6);' +
@@ -322,6 +364,29 @@ fn autologin_script(d: &Device) -> Option<String> {
 fn stream_watchdog_script(d: &Device) -> Option<String> {
     let origin = serde_json::to_string(&d.url).ok()?;
     Some(include_str!("stream_watchdog.js").replace("__ORIGIN__", &origin))
+}
+
+#[cfg(target_os = "linux")]
+/// Linux: with `NANOKVM_CONTROL_CONSOLE_LOG=1`, console pages' `console.*` messages go to stdout
+/// (for troubleshooting device web interfaces).
+fn console_log_to_stdout(webview: &webkit2gtk::WebView) {
+    use webkit2gtk::{SettingsExt, WebViewExt};
+    if std::env::var_os("NANOKVM_CONTROL_CONSOLE_LOG").is_some_and(|v| v == "1") {
+        if let Some(settings) = WebViewExt::settings(webview) {
+            settings.set_enable_write_console_messages_to_stdout(true);
+        }
+    }
+}
+
+/// Linux: WebKitGTK ships with WebRTC and getUserMedia turned off, and wry leaves them off. The
+/// NanoKVM Go's page needs both (audio always goes over WebRTC; video can too).
+#[cfg(target_os = "linux")]
+fn enable_webrtc(webview: &webkit2gtk::WebView) {
+    use webkit2gtk::{SettingsExt, WebViewExt};
+    if let Some(settings) = WebViewExt::settings(webview) {
+        settings.set_enable_webrtc(true);
+        settings.set_enable_media_stream(true);
+    }
 }
 
 /// Linux/WebKitGTK: turn off the disk cache of a webview's web context. With it on, WebKit
@@ -350,6 +415,8 @@ struct ConsoleSpec {
     scripts: Vec<String>,
     /// Window title for pop-out windows.
     title: String,
+    /// Origin whose page may use the microphone and camera without asking (NanoKVM consoles).
+    media_origin: Option<String>,
     /// HTTPS web console: the device whose pinned certificate the webview must accept (see
     /// console_tls). The webview then starts on about:blank and is navigated once the check is in.
     pin: Option<String>,
@@ -358,17 +425,22 @@ struct ConsoleSpec {
 impl ConsoleSpec {
     /// The URL to create the webview with.
     fn initial_url(&self) -> WebviewUrl {
-        if self.pin.is_some() {
+        if self.deferred() {
             WebviewUrl::External(Url::parse("about:blank").unwrap())
         } else {
             self.url.clone()
         }
     }
 
-    /// The URL to navigate to after the certificate check is installed (when there is one).
+    /// Whether the webview must be set up (certificate check, WebRTC) before the page loads.
+    fn deferred(&self) -> bool {
+        self.pin.is_some() || self.media_origin.is_some()
+    }
+
+    /// The URL to navigate to once the webview is set up (when that has to come first).
     fn deferred_url(&self) -> Option<Url> {
-        match (&self.pin, &self.url) {
-            (Some(_), WebviewUrl::External(u)) => Some(u.clone()),
+        match &self.url {
+            WebviewUrl::External(u) if self.deferred() => Some(u.clone()),
             _ => None,
         }
     }
@@ -392,7 +464,7 @@ fn pin_check(app: &AppHandle, id: &str) -> console_tls::Check {
             console_tls::Verdict::Refuse(format!(
                 "{} presented a different certificate than the one saved for it, so its console was not loaded \
                  (it could be someone impersonating it). New SHA-256 fingerprint: {fp}. If you expected this, \
-                 for example after a certificate renewal, use Edit > Forget certificate on the device and connect again.",
+                 for example after a certificate renewal, use Forget certificate in the device's settings (gear button) and connect again.",
                 d.name
             ))
         }
@@ -409,6 +481,25 @@ fn install_pin_check(p: &tauri::webview::PlatformWebview, check: console_tls::Ch
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = (p, check);
+}
+
+/// Answers microphone and camera requests of a console webview: allowed for the device's own page
+/// (the NanoKVM Go asks for them for audio and camera passthrough), WebKit's default otherwise.
+/// The system may still ask once (e.g. KDE's camera portal); it remembers that answer itself.
+fn media_permissions<R: tauri::Runtime>(
+    origin: Option<String>,
+) -> impl Fn(tauri::Webview<R>, tauri::webview::PermissionKind) -> tauri::webview::PermissionResponse + Send + Sync + 'static {
+    use tauri::webview::{PermissionKind, PermissionResponse};
+    move |webview, kind| {
+        let on_device = match (&origin, webview.url()) {
+            (Some(origin), Ok(url)) => url.origin().ascii_serialization() == *origin,
+            _ => false,
+        };
+        match kind {
+            PermissionKind::Microphone | PermissionKind::Camera if on_device => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
+        }
+    }
 }
 
 /// HTTPS web consoles pin the device's certificate in the webview.
@@ -458,7 +549,7 @@ async fn console_spec(app: &AppHandle, state: &AppState, id: &str, label: &str) 
     if let Some((server_id, target)) = parse_guest_id(id) {
         let server = device(state, &server_id)?;
         if server.username.is_empty() || server.password.is_empty() {
-            return Err("Save the Proxmox username and password first (Edit)".into());
+            return Err("Save the Proxmox username and password first (gear button on the device)".into());
         }
         let name = state
             .guest_names
@@ -480,26 +571,55 @@ async fn console_spec(app: &AppHandle, state: &AppState, id: &str, label: &str) 
             url: WebviewUrl::App("vnc/index.html".into()),
             scripts: vec![script],
             title: format!("{name} — {}", server.name),
+            media_origin: None,
             pin: None,
         });
     }
     let d = device(state, id)?;
     match d.kind {
-        DeviceKind::Nanokvm => Ok(ConsoleSpec {
-            url: console_url(&d)?,
-            scripts: [autologin_script(&d), stream_watchdog_script(&d)].into_iter().flatten().collect(),
-            title: format!("{} — NanoKVM", d.name),
-            pin: web_console_pin(&d),
-        }),
+        DeviceKind::Nanokvm => {
+            let mut d = d;
+            // Which login it wants, and whether it moved to HTTPS (see nanokvm.rs).
+            let format = match nanokvm::probe(&state.http, &state.nanokvm_formats, &d.url).await {
+                Ok(probe) => {
+                    if probe.origin != d.url {
+                        state.store.lock().unwrap().set_url(&d.id, &probe.origin);
+                        d = device(state, id)?;
+                    }
+                    probe.format
+                }
+                Err(e) => {
+                    // As before this check existed; right for the original NanoKVM.
+                    eprintln!("[nanokvm] could not read {}'s web interface ({e}); assuming the original login", d.name);
+                    nanokvm::PasswordFormat::Encrypted
+                }
+            };
+            {
+                let mut go = state.nanokvm_go.lock().unwrap();
+                if format == nanokvm::PasswordFormat::Plain {
+                    go.insert(d.id.clone());
+                } else {
+                    go.remove(&d.id);
+                }
+            }
+            Ok(ConsoleSpec {
+                url: console_url(&d)?,
+                scripts: [autologin_script(&d, format), stream_watchdog_script(&d)].into_iter().flatten().collect(),
+                title: format!("{} — NanoKVM", d.name),
+                media_origin: Some(d.url.clone()),
+                pin: web_console_pin(&d),
+            })
+        }
         DeviceKind::Pikvm => Ok(ConsoleSpec {
             url: console_url(&d)?,
-            scripts: autologin_script(&d).into_iter().collect(),
+            scripts: autologin_script(&d, nanokvm::PasswordFormat::Encrypted).into_iter().collect(),
             title: format!("{} — PiKVM", d.name),
+            media_origin: None,
             pin: web_console_pin(&d),
         }),
         DeviceKind::Idrac => {
             if d.username.is_empty() || d.password.is_empty() {
-                return Err("Save the iDRAC username and password first (Edit)".into());
+                return Err("Save the iDRAC username and password first (gear button on the device)".into());
             }
             let reply = idrac::console_url(&idrac::Idrac {
                 base: d.url.clone(),
@@ -516,6 +636,7 @@ async fn console_spec(app: &AppHandle, state: &AppState, id: &str, label: &str) 
                 url: WebviewUrl::External(location),
                 scripts: vec![],
                 title: format!("{} — iDRAC", d.name),
+                media_origin: None,
                 pin: Some(d.id.clone()),
             })
         }
@@ -531,12 +652,13 @@ async fn console_spec(app: &AppHandle, state: &AppState, id: &str, label: &str) 
                 url: WebviewUrl::App("vnc/index.html".into()),
                 scripts: vec![script],
                 title: format!("{} — VNC", d.name),
+                media_origin: None,
                 pin: None,
             })
         }
         DeviceKind::SupermicroIkvm => {
             if d.username.is_empty() || d.password.is_empty() {
-                return Err("Save the BMC username and password first (Edit)".into());
+                return Err("Save the BMC username and password first (gear button on the device)".into());
             }
             let url = Url::parse(&d.url).map_err(|e| e.to_string())?;
             let host = url.host_str().ok_or("The address has no host")?.to_string();
@@ -548,6 +670,7 @@ async fn console_spec(app: &AppHandle, state: &AppState, id: &str, label: &str) 
                 url: WebviewUrl::App("vnc/index.html".into()),
                 scripts: vec![script],
                 title: format!("{} — iKVM", d.name),
+                media_origin: None,
                 pin: None,
             })
         }
@@ -598,6 +721,200 @@ fn close_tab_webview(app: &AppHandle, id: &str) {
         let _ = w.close();
     }
     stop_relay(app, &tab_label(id));
+    stop_audio(app, id);
+}
+
+// ---------------------------------------------------------------- audio (NanoKVM Go)
+
+/// A console's audio passthrough as the UI shows it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioView {
+    /// Whether the console can have the app's own audio passthrough (NanoKVM Go, Linux).
+    available: bool,
+    speaker: bool,
+    mic: bool,
+    /// "off", "connecting", "on" or "error".
+    state: String,
+    error: String,
+}
+
+fn audio_view(state: &AppState, id: &str) -> AudioView {
+    #[cfg(target_os = "linux")]
+    {
+        let s = state.audio.status(id);
+        AudioView {
+            available: state.nanokvm_go.lock().unwrap().contains(id),
+            speaker: s.speaker,
+            mic: s.mic,
+            state: s.state.to_string(),
+            error: s.error,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Elsewhere the console's own page does it (the system webview has WebRTC).
+        let _ = (state, id);
+        AudioView { available: false, speaker: false, mic: false, state: "off".into(), error: String::new() }
+    }
+}
+
+fn stop_audio(app: &AppHandle, id: &str) {
+    #[cfg(target_os = "linux")]
+    app.state::<AppState>().audio.stop(id);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (app, id);
+}
+
+/// The console's session cookie, read from its webview (tab or window). Asks WebKit's cookie
+/// manager directly: Tauri's `cookies_for_url` spins a nested GTK loop that can hang here.
+#[cfg(target_os = "linux")]
+async fn console_token(app: &AppHandle, id: &str, origin: &str) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let url = format!("{origin}/");
+    let read = move |p: tauri::webview::PlatformWebview| {
+        use webkit2gtk::{CookieManagerExt, WebViewExt, WebsiteDataManagerExt};
+        let send = move |token: Option<String>| {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(token);
+            }
+        };
+        let Some(manager) = p.inner().website_data_manager().and_then(|m| m.cookie_manager()) else {
+            return send(None);
+        };
+        manager.cookies(&url, None::<&gtk::gio::Cancellable>, move |cookies| {
+            let token = cookies.ok().and_then(|list| {
+                list.into_iter().find_map(|mut c| {
+                    (c.name().as_deref() == Some("nano-kvm-token")).then(|| c.value().map(|v| v.to_string())).flatten()
+                })
+            });
+            send(token);
+        });
+    };
+    let sent = if let Some(w) = app.get_webview(&tab_label(id)) {
+        w.with_webview(read)
+    } else if let Some(w) = app.get_webview_window(&window_label(id)) {
+        w.with_webview(read)
+    } else {
+        return Err("Open the device's console first".into());
+    };
+    sent.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .map_err(|_| "Timed out reading the console's login".to_string())?
+        .map_err(|_| "Could not read the console's login".to_string())
+}
+
+/// Reloads a console (tab or window), e.g. so its video stream reconnects.
+#[cfg(target_os = "linux")]
+fn reload_console(app: &AppHandle, id: &str) {
+    if let Some(w) = app.get_webview(&tab_label(id)) {
+        let _ = w.reload();
+    } else if let Some(w) = app.get_webview_window(&window_label(id)) {
+        let _ = w.reload();
+    }
+}
+
+/// Tells the UI (and the console's window menu) about a change in a console's audio.
+#[cfg(target_os = "linux")]
+fn audio_reporter(app: &AppHandle) -> audio::Report {
+    use tauri::Emitter;
+    let app = app.clone();
+    Arc::new(move |s: audio::Status| {
+        let _ = app.emit_to(UI_WEBVIEW, "audio-status", &s);
+        if let Some(w) = app.get_webview_window(&window_label(&s.id)) {
+            sync_audio_menu(&w, s.speaker, s.mic);
+            if !s.error.is_empty() {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                app.dialog()
+                    .message(&s.error)
+                    .title("Audio")
+                    .kind(MessageDialogKind::Warning)
+                    .parent(&w)
+                    .show(|_| {});
+            }
+        }
+    })
+}
+
+/// Switches a console's speaker / microphone passthrough.
+#[cfg(target_os = "linux")]
+async fn switch_audio(app: &AppHandle, id: &str, want: audio::Want) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if !state.nanokvm_go.lock().unwrap().contains(id) {
+        return Err("Audio passthrough is only available in NanoKVM Go consoles".into());
+    }
+    if state.audio.update(id, want) {
+        return Ok(());
+    }
+    let d = device(&state, id)?;
+    let origin = Url::parse(&d.url).map_err(|e| e.to_string())?.origin().ascii_serialization();
+    let token = console_token(app, id, &origin)
+        .await?
+        .ok_or("Not logged in yet. Log in to the console first, then try again.")?;
+    let conn = audio::Conn {
+        origin,
+        token,
+        fingerprint: Some(d.tls_fingerprint.clone()).filter(|f| !f.is_empty()),
+        name: d.name.clone(),
+        on_connected: {
+            let (app, id) = (app.clone(), id.to_string());
+            Box::new(move || reload_console(&app, &id))
+        },
+    };
+    state.audio.start(id, conn, want, audio_reporter(app));
+    Ok(())
+}
+
+#[tauri::command]
+fn audio_status(state: State<AppState>, id: String) -> AudioView {
+    audio_view(&state, &id)
+}
+
+#[tauri::command]
+async fn set_audio(app: AppHandle, state: State<'_, AppState>, id: String, speaker: bool, mic: bool) -> Result<AudioView, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(e) = switch_audio(&app, &id, audio::Want { speaker, mic }).await {
+            eprintln!("[audio] {id}: {e}");
+            return Err(e);
+        }
+        Ok(audio_view(&state, &id))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // The console's own page does it there (the system webview has WebRTC).
+        let _ = (app, state, id, speaker, mic);
+        Err("Use the speaker and microphone buttons in the console's own toolbar".into())
+    }
+}
+
+/// Pop-out windows of NanoKVM Go consoles get an Audio menu (they have no tab bar).
+#[cfg(target_os = "linux")]
+fn audio_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, SubmenuBuilder};
+    let speaker = CheckMenuItemBuilder::with_id("audio-speaker", "Speaker").checked(false).build(app)?;
+    let mic = CheckMenuItemBuilder::with_id("audio-mic", "Microphone").checked(false).build(app)?;
+    let audio = SubmenuBuilder::with_id(app, "audio", "Audio").item(&speaker).item(&mic).build()?;
+    MenuBuilder::new(app).item(&audio).build()
+}
+
+#[cfg(target_os = "linux")]
+fn audio_menu_items(w: &tauri::WebviewWindow) -> Option<(tauri::menu::CheckMenuItem<tauri::Wry>, tauri::menu::CheckMenuItem<tauri::Wry>)> {
+    let menu = w.menu()?;
+    let sub = menu.get("audio")?.as_submenu()?.clone();
+    let speaker = sub.get("audio-speaker")?.as_check_menuitem()?.clone();
+    let mic = sub.get("audio-mic")?.as_check_menuitem()?.clone();
+    Some((speaker, mic))
+}
+
+#[cfg(target_os = "linux")]
+fn sync_audio_menu(w: &tauri::WebviewWindow, speaker: bool, mic: bool) {
+    if let Some((s, m)) = audio_menu_items(w) {
+        let _ = s.set_checked(speaker);
+        let _ = m.set_checked(mic);
+    }
 }
 
 // ---------------------------------------------------------------- device store
@@ -791,7 +1108,7 @@ async fn list_guests(app: AppHandle, state: State<'_, AppState>, id: String) -> 
         return Err("Not a Proxmox server".into());
     }
     if server.username.is_empty() || server.password.is_empty() {
-        return Err("Save the Proxmox username and password first (Edit)".into());
+        return Err("Save the Proxmox username and password first (gear button on the device)".into());
     }
     let reply = proxmox::list_guests(&pve_server(&server), &state.pve_sessions).await;
     if let Some(fp) = reply.fingerprint {
@@ -847,7 +1164,8 @@ async fn open_tab(app: AppHandle, state: State<'_, AppState>, id: String) -> Res
         let bounds = *state.bounds.lock().unwrap();
         let label = tab_label(&id);
         let spec = console_spec(&app, &state, &id, &label).await?;
-        let mut builder = WebviewBuilder::new(&label, spec.initial_url());
+        let mut builder =
+            WebviewBuilder::new(&label, spec.initial_url()).on_permission_request(media_permissions(spec.media_origin.clone()));
         if let Some(dir) = &state.webview_data {
             builder = builder.data_directory(dir.clone());
         }
@@ -863,6 +1181,7 @@ async fn open_tab(app: AppHandle, state: State<'_, AppState>, id: String) -> Res
             }
         };
         let check = spec.pin.as_deref().map(|id| pin_check(&app, id));
+        let media = spec.media_origin.is_some();
         let _ = webview.with_webview(move |p| {
             if let Some(check) = check {
                 install_pin_check(&p, check);
@@ -871,6 +1190,10 @@ async fn open_tab(app: AppHandle, state: State<'_, AppState>, id: String) -> Res
             {
                 use gtk::prelude::Cast;
                 disable_disk_cache(&p.inner());
+                console_log_to_stdout(&p.inner());
+                if media {
+                    enable_webrtc(&p.inner());
+                }
                 gtk_overlay::adopt_console(p.inner().upcast(), bounds.gtk_rect());
             }
         });
@@ -904,6 +1227,7 @@ async fn open_window(app: AppHandle, state: State<'_, AppState>, id: String) -> 
     }
     let spec = console_spec(&app, &state, &id, &label).await?;
     let mut builder = WebviewWindowBuilder::new(&app, &label, spec.initial_url())
+        .on_permission_request(media_permissions(spec.media_origin.clone()))
         .title(&spec.title)
         .inner_size(1280.0, 800.0)
         .min_inner_size(640.0, 400.0);
@@ -913,6 +1237,12 @@ async fn open_window(app: AppHandle, state: State<'_, AppState>, id: String) -> 
     for script in spec.scripts.iter().cloned() {
         builder = builder.initialization_script(script);
     }
+    #[cfg(target_os = "linux")]
+    let go = state.nanokvm_go.lock().unwrap().contains(&id);
+    #[cfg(target_os = "linux")]
+    if go {
+        builder = builder.menu(audio_menu(&app).map_err(|e| e.to_string())?);
+    }
     let window = match builder.build() {
         Ok(w) => w,
         Err(e) => {
@@ -920,19 +1250,55 @@ async fn open_window(app: AppHandle, state: State<'_, AppState>, id: String) -> 
             return Err(format!("Could not open console window: {e}"));
         }
     };
-    let (handle, closed_label) = (app.clone(), label.clone());
+    let (handle, closed_label, closed_id) = (app.clone(), label.clone(), id.clone());
     window.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
             stop_relay(&handle, &closed_label);
+            stop_audio(&handle, &closed_id);
         }
     });
+    #[cfg(target_os = "linux")]
+    if go {
+        let (handle, menu_id) = (app.clone(), id.clone());
+        window.on_menu_event(move |_, event| {
+            if !event.id().as_ref().starts_with("audio-") {
+                return;
+            }
+            let Some(w) = handle.get_webview_window(&window_label(&menu_id)) else { return };
+            let w = &w;
+            // The clicked item has already toggled itself; the session then reports the real state.
+            let Some((speaker, mic)) = audio_menu_items(w) else { return };
+            let want = audio::Want {
+                speaker: speaker.is_checked().unwrap_or(false),
+                mic: mic.is_checked().unwrap_or(false),
+            };
+            let (handle, id, w) = (handle.clone(), menu_id.clone(), w.clone());
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = switch_audio(&handle, &id, want).await {
+                    let s = handle.state::<AppState>().audio.status(&id);
+                    sync_audio_menu(&w, s.speaker, s.mic);
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    handle.dialog().message(e).title("Audio").kind(MessageDialogKind::Warning).parent(&w).show(|_| {});
+                }
+            });
+        });
+    }
     let check = spec.pin.as_deref().map(|id| pin_check(&app, id));
+    let media = spec.media_origin.is_some();
     let _ = window.with_webview(move |p| {
         if let Some(check) = check {
             install_pin_check(&p, check);
         }
         #[cfg(target_os = "linux")]
-        disable_disk_cache(&p.inner());
+        {
+            disable_disk_cache(&p.inner());
+            console_log_to_stdout(&p.inner());
+            if media {
+                enable_webrtc(&p.inner());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = media;
     });
     if let Some(url) = spec.deferred_url() {
         let _ = window.navigate(url);
@@ -1011,6 +1377,10 @@ fn main() {
                 bmc_http: ikvm::http_client()?,
                 relays: Mutex::new(HashMap::new()),
                 pve_sessions: Arc::new(proxmox::Sessions::default()),
+                nanokvm_formats: nanokvm::Formats::default(),
+                nanokvm_go: Mutex::new(HashSet::new()),
+                #[cfg(target_os = "linux")]
+                audio: audio::Sessions::default(),
                 guest_names: Mutex::new(HashMap::new()),
                 bounds: Mutex::new(ConsoleBounds { x: 0.0, y: 44.0, width: 1280.0, height: 776.0 }),
                 webview_data: location.webview_data.clone(),
@@ -1037,6 +1407,7 @@ fn main() {
             ui.with_webview(|p| {
                 use gtk::prelude::Cast;
                 disable_disk_cache(&p.inner());
+                console_log_to_stdout(&p.inner());
                 gtk_overlay::install(p.inner().upcast());
             })?;
             #[cfg(not(target_os = "linux"))]
@@ -1062,7 +1433,9 @@ fn main() {
             show_tab,
             close_tab,
             open_window,
-            set_layout
+            set_layout,
+            audio_status,
+            set_audio
         ])
         .run(tauri::generate_context!())
         .expect("error while running NanoKVM Control");

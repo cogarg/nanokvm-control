@@ -184,6 +184,9 @@ pub struct Settings {
     /// workaround for GPU driver problems. Read once at startup, before any webview exists.
     #[serde(default)]
     pub compat_renderer: bool,
+    /// The device list shows one line per device, group and Proxmox server.
+    #[serde(default)]
+    pub compact_list: bool,
 }
 
 pub fn load_settings(devices_file: &PathBuf) -> Settings {
@@ -543,6 +546,18 @@ impl Store {
         }
     }
 
+    /// Saves a new address for a device whose web interface moved (e.g. from http to https).
+    /// The old certificate pin doesn't apply to the new address.
+    pub fn set_url(&mut self, id: &str, url: &str) {
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == id) {
+            if d.url != url {
+                d.url = url.to_string();
+                d.tls_fingerprint.clear();
+                let _ = self.save();
+            }
+        }
+    }
+
     pub fn delete(&mut self, id: &str) -> Result<(), String> {
         if self.devices.iter().any(|d| d.id == id && d.keychain) {
             if let Err(e) = self.secrets.delete(id) {
@@ -757,18 +772,21 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_renderer_setting_without_tab_restore() {
+    fn keeps_the_renderer_and_list_settings_without_tab_restore() {
         let (dir, path) = temp_store_file("[]");
         assert!(!load_settings(&path).compat_renderer);
+        assert!(!load_settings(&path).compact_list);
         let settings = Settings {
             restore_tabs: false,
             open_tabs: vec!["a".into()],
             active_tab: Some("a".into()),
             compat_renderer: true,
+            compact_list: true,
         };
         save_settings(&path, &settings).unwrap();
         let back = load_settings(&path);
         assert!(back.compat_renderer);
+        assert!(back.compact_list);
         assert!(back.open_tabs.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }

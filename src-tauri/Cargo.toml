@@ -1,6 +1,6 @@
 [package]
 name = "nanokvm-control"
-version = "0.6.0"
+version = "0.7.0"
 description = "Desktop control center for Sipeed NanoKVM devices"
 edition = "2021"
 
@@ -38,8 +38,15 @@ custom-protocol = ["tauri/custom-protocol"]
 
 # Linux: console tabs are laid out with a GtkOverlay (see gtk_overlay in main.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
+async-trait = "0.1"
+bytes = "1"
 gtk = "0.18"
+pulse = { package = "libpulse-binding", version = "2" }
+psimple = { package = "libpulse-simple-binding", version = "2" }
+opus = "0.4"
+rtc = "0.21"
 webkit2gtk = "2.0"
+webrtc = "0.21"
 
 # Windows: certificate pinning in console webviews (see console_tls.rs).
 [target.'cfg(windows)'.dependencies]

@@ -138,8 +138,46 @@ function deviceCard(d) {
   } else if (!d.autoLogin) meta.textContent = `${label} · manual login`;
   else if (d.username && d.hasPassword) meta.textContent = `${label} · auto-login as ${d.username}`;
   else warn(`auto-login is on, but the ${d.username ? 'password' : 'username'} is missing`);
+  // The compact list shows only the name; the rest is in its tooltip.
+  node.querySelector('.name').title = [d.name, d.url, meta.textContent].filter(Boolean).join('\n');
   return node;
 }
+
+// Collapsed group and Proxmox sections ('group:<id>' / 'pve:<id>'), remembered in this UI's storage.
+const COLLAPSED_KEY = 'collapsedSections';
+const collapsed = new Set(
+  (() => {
+    try {
+      return JSON.parse(localStorage.getItem(COLLAPSED_KEY)) || [];
+    } catch {
+      return [];
+    }
+  })()
+);
+
+function applyCollapsed(sec, key) {
+  const shut = collapsed.has(key);
+  sec.dataset.section = key;
+  sec.classList.toggle('collapsed', shut);
+  const btn = sec.querySelector('[data-toggle]');
+  btn.textContent = shut ? '+' : '\u2212';
+  btn.setAttribute('aria-expanded', String(!shut));
+  btn.title = shut ? 'Show its devices' : 'Hide its devices';
+  btn.setAttribute('aria-label', btn.title);
+}
+
+homeEl.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('[data-toggle]');
+  if (!btn) return;
+  const sec = btn.closest('[data-section]');
+  const key = sec.dataset.section;
+  if (collapsed.has(key)) collapsed.delete(key);
+  else collapsed.add(key);
+  try {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+  } catch {}
+  applyCollapsed(sec, key);
+});
 
 // Ungrouped devices first, then one section per standard group, then the Proxmox servers.
 function render() {
@@ -159,6 +197,7 @@ function render() {
       sec.querySelector('.pve-sub').textContent = `${members.length} device${members.length === 1 ? '' : 's'}`;
       sec.querySelector('.group-empty').hidden = members.length > 0;
       sec.querySelector('.grid').replaceChildren(...members.map(deviceCard));
+      applyCollapsed(sec, `group:${g.id}`);
       return sec;
     })
   );
@@ -189,12 +228,13 @@ function renderServers() {
         ? `Certificate SHA-256 ${d.tlsFingerprint} (pinned)`
         : 'Certificate not seen yet';
       const missing = !d.username || !d.hasPassword;
-      const err = missing ? 'Add the Proxmox username and password with Edit.' : info?.error || '';
+      const err = missing ? 'Add the Proxmox username and password with the gear button.' : info?.error || '';
       showError(sec.querySelector('.pve-error'), err);
       const dot = sec.querySelector('.dot');
       dot.dataset.status = !info ? 'unknown' : info.error || missing ? 'offline' : 'online';
       dot.title = !info ? 'Checking…' : info.error ? 'Not available' : 'Connected';
       sec.querySelector('.guests').replaceChildren(...list.map(guestCard));
+      applyCollapsed(sec, `pve:${d.id}`);
       return sec;
     })
   );
@@ -298,6 +338,7 @@ function renderTabs() {
       node.title = info.title;
       node.querySelector('.tab-name').textContent = info.name;
       node.setAttribute('aria-selected', String(tileMode ? tiles.includes(id) : active === id));
+      renderAudioButtons(node, id);
       return node;
     })
   );
@@ -310,6 +351,69 @@ function renderTabs() {
   saveSession();
   applyLayout();
 }
+
+// ---------------------------------------------------------------- audio (NanoKVM Go, Linux)
+
+// The app's own speaker / microphone passthrough, by console id (see audio.rs). Only shown where
+// the console's page can't do it itself.
+const audio = new Map(); // id -> { available, speaker, mic, state, error }
+const audioNote = $('#audio-note');
+let audioNoteTimer = null;
+const AUDIO_TITLES = {
+  speaker: ['Play the device\'s audio here', 'Stop playing the device\'s audio'],
+  mic: ['Send this computer\'s microphone to the device', 'Stop sending the microphone'],
+};
+
+function renderAudioButtons(node, id) {
+  const a = audio.get(id);
+  for (const kind of ['speaker', 'mic']) {
+    const btn = node.querySelector(`[data-tab-action="${kind}"]`);
+    btn.hidden = !a?.available;
+    if (!a) continue;
+    const on = a[kind];
+    btn.setAttribute('aria-pressed', String(on));
+    btn.dataset.state = a.state === 'error' ? 'error' : on && a.state === 'connecting' ? 'connecting' : '';
+    btn.title = AUDIO_TITLES[kind][on ? 1 : 0];
+    btn.setAttribute('aria-label', btn.title);
+  }
+}
+
+function showAudioNote(msg) {
+  clearTimeout(audioNoteTimer);
+  audioNote.textContent = msg;
+  audioNote.title = `${msg}\n(click to dismiss)`;
+  audioNote.hidden = !msg;
+  if (msg) audioNoteTimer = setTimeout(() => (audioNote.hidden = true), 15000);
+}
+audioNote.addEventListener('click', () => showAudioNote(''));
+
+async function refreshAudio(id) {
+  try {
+    audio.set(id, await invoke('audio_status', { id }));
+    renderTabs();
+  } catch {}
+}
+
+async function toggleAudio(id, kind) {
+  const a = audio.get(id);
+  if (!a) return;
+  const want = { speaker: a.speaker, mic: a.mic, [kind]: !a[kind] };
+  try {
+    audio.set(id, await invoke('set_audio', { id, ...want }));
+    showAudioNote('');
+  } catch (e) {
+    showAudioNote(`${consoleInfo(id)?.name ?? ''}: ${e}`);
+  }
+  renderTabs();
+}
+
+window.__TAURI__.event.listen('audio-status', ({ payload: s }) => {
+  const a = audio.get(s.id);
+  if (!a) return;
+  audio.set(s.id, { ...a, speaker: s.speaker, mic: s.mic, state: s.state, error: s.error });
+  if (s.error) showAudioNote(`${consoleInfo(s.id)?.name ?? ''}: ${s.error}`);
+  if (tabs.includes(s.id)) renderTabs();
+});
 
 // ---------------------------------------------------------------- tiled view
 
@@ -429,6 +533,7 @@ async function connect(id) {
     if (where === 'window') return; // already popped out: its window was focused
     if (!tabs.includes(id)) tabs.push(id);
     showError(errorEl, '');
+    refreshAudio(id);
     if (tileMode) return addTile(id);
     active = id;
     touchRecent(id);
@@ -489,6 +594,7 @@ tabsEl.addEventListener('click', (ev) => {
   const action = ev.target.closest('[data-tab-action]')?.dataset.tabAction;
   if (action === 'close') return closeTab(id);
   if (action === 'popout') return openWindow(id);
+  if (action === 'speaker' || action === 'mic') return toggleAudio(id, action);
   if (tileMode || active !== id) activate(id);
 });
 // Middle-click closes a tab, like a browser.
@@ -845,6 +951,11 @@ async function loadSettings() {
   } catch (e) {
     showError(errorEl, String(e));
   }
+  applyListStyle();
+}
+
+function applyListStyle() {
+  document.body.classList.toggle('compact', !!settings.compactList);
 }
 
 // Remembers the open tabs while "reopen tabs" is on (debounced).
@@ -854,7 +965,13 @@ function saveSession() {
   clearTimeout(sessionTimer);
   sessionTimer = setTimeout(() => {
     invoke('save_settings', {
-      settings: { restoreTabs: true, openTabs: tabs, activeTab: active, compatRenderer: !!settings.compatRenderer },
+      settings: {
+        restoreTabs: true,
+        openTabs: tabs,
+        activeTab: active,
+        compatRenderer: !!settings.compatRenderer,
+        compactList: !!settings.compactList,
+      },
     }).catch(() => {});
   }, 300);
 }
@@ -876,6 +993,7 @@ $('#settings-btn').addEventListener('click', async () => {
   showError($('#settings-error'), '');
   showError($('#backup-result'), '');
   settingsForm.elements.restoreTabs.checked = !!settings.restoreTabs;
+  settingsForm.elements.compactList.checked = !!settings.compactList;
   $('#password-storage').textContent =
     settings.passwordStorage === 'keychain'
       ? 'Passwords are stored in the system keychain.'
@@ -904,12 +1022,21 @@ settingsForm.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const restoreTabs = settingsForm.elements.restoreTabs.checked;
   const compatRenderer = settingsForm.elements.compatRenderer.checked;
+  const compactList = settingsForm.elements.compactList.checked;
   try {
     await invoke('save_settings', {
-      settings: { restoreTabs, openTabs: restoreTabs ? tabs : [], activeTab: restoreTabs ? active : null, compatRenderer },
+      settings: {
+        restoreTabs,
+        openTabs: restoreTabs ? tabs : [],
+        activeTab: restoreTabs ? active : null,
+        compatRenderer,
+        compactList,
+      },
     });
     settings.restoreTabs = restoreTabs;
     settings.compatRenderer = compatRenderer;
+    settings.compactList = compactList;
+    applyListStyle();
     settingsDialog.close();
   } catch (e) {
     showError($('#settings-error'), String(e));

@@ -34,6 +34,8 @@ is reachable, and opens their consoles in tabs or separate windows, logging you 
 - **Tiled view:** the tile button in the tab bar shows up to 4 open consoles side by side; clicking
   another tab adds it, each tile can be shown alone or removed
 - **Reopen tabs** from the last session at startup (off unless turned on in **Settings**)
+- **Compact device list** (Settings): one line per device, group and Proxmox server, with just the
+  name, Connect, open in new window and the settings (gear) button
 - **Compatibility renderer** (Linux, in **Settings**) for graphics drivers that misbehave with WebKit
 - Online/offline status, polled every 15 s
 - **Connect** opens the device's console in a **tab** of the main window; switch with the tab bar,
@@ -42,6 +44,20 @@ is reachable, and opens their consoles in tabs or separate windows, logging you 
   window; Connect on a popped-out device focuses that window instead of opening a duplicate tab
 - Auto-login: the app performs the NanoKVM login from inside the console itself, so the session
   cookie is set exactly as if you had logged in by hand
+- **NanoKVM Go** works as a NanoKVM device. Its firmware expects a different login than the original
+  NanoKVM; the app tells them apart from the device's public web page files (no login attempt
+  needed). A device saved as `http://` that redirects to HTTPS is switched to its `https://` address
+  and its certificate pinned
+- NanoKVM consoles get the **microphone and camera without a prompt** while they show the device's own
+  page (the NanoKVM Go asks for them for audio and camera passthrough); your desktop may still ask
+  once for camera access
+- **NanoKVM Go audio on Linux:** the Go's speaker and microphone passthrough runs over WebRTC, which
+  the WebKitGTK of Linux distributions doesn't include, so the console page can't offer it. The app
+  does it itself instead: a Go console tab gets **speaker** and **microphone** buttons (a popped-out
+  window gets an **Audio** menu). The speaker plays the target machine's audio through PulseAudio /
+  PipeWire; the microphone sends this computer's default input to the Go's virtual microphone. It
+  uses the console's own login and the same connection the Go's web page uses, alongside the
+  console's video. On Windows and macOS the console's own toolbar buttons work as in a browser
 - Consoles (tabs and windows) have **no** access to the app's commands: only the device-manager UI
   may call them (enforced with Tauri capabilities; see `src-tauri/build.rs`)
 
@@ -59,9 +75,9 @@ Runs on **Linux, macOS and Windows**. Each OS uses its own web engine for the co
 
 - **All:** Rust (stable). No Node.js code is involved: the UI in `ui/` is plain HTML/CSS/JS.
 - **Linux (Arch/CachyOS):**
-  `sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl appmenu-gtk-module libappindicator-gtk3 librsvg`
+  `sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl appmenu-gtk-module libappindicator-gtk3 librsvg libpulse cmake`
 - **Linux (Debian/Ubuntu):**
-  `sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev build-essential`
+  `sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev libpulse-dev cmake build-essential`
 - **macOS:** Xcode Command Line Tools (`xcode-select --install`).
 - **Windows:** Visual Studio Build Tools with the "Desktop development with C++" workload.
 
@@ -185,9 +201,9 @@ Devices with HTTPS often use self-signed certificates (Proxmox, iDRAC, PiKVM, Na
 mode). The app trusts the certificate a device presents on first contact and saves its SHA-256
 fingerprint with the device ("trust on first use"). From then on a different certificate is
 refused, with a message showing the new fingerprint, both for the app's own requests (logins,
-Proxmox API) and inside console tabs. The pinned fingerprint is shown in the device's **Edit** dialog
+Proxmox API) and inside console tabs. The pinned fingerprint is shown in the device's settings dialog (gear button)
 (and on Proxmox sections); compare it with the one the device shows. After a legitimate certificate
-change, use **Edit > Forget certificate**.
+change, use **Forget certificate** in its settings (gear button).
 
 In console tabs this uses each web engine's certificate-error hook: WebKitGTK on Linux, WebView2 on
 Windows. macOS's WKWebView offers no such hook through Tauri, so on macOS consoles with self-signed
@@ -207,7 +223,7 @@ How it works (`src-tauri/src/proxmox.rs`):
   certificate it sees on first contact and saves its SHA-256 fingerprint (shown under the server's
   name; compare it with *Node > System > Certificates* in Proxmox). Later connections with a
   different certificate are refused before the password is sent. After a legitimate certificate
-  change, use *Edit > Forget certificate*.
+  change, use *Forget certificate* in its settings (gear button).
 - **Login:** username + password for a Proxmox ticket, kept in memory and renewed before it expires.
   Accounts with two-factor authentication aren't supported.
 - **Consoles:** the console page (the same noVNC page as for Supermicro) connects to a local relay.
@@ -291,6 +307,13 @@ src-tauri/Info.plist   macOS: allow plain-HTTP consoles (ATS) + Local Network pr
   page's own request then waits forever, and reloading doesn't help. The app turns off WebKitGTK's
   disk cache (Linux), and `stream_watchdog.js` re-requests the stream under a fresh URL if no
   picture shows within 4 s (all platforms). The same symptom in a regular browser has other causes.
+- **NanoKVM Go audio (Linux):** needs the Go's virtual audio device on (Settings > Device > Virtual
+  Audio; the speaker needs its two-way mode), and the target machine's sound output set to the Go.
+  The Go sends nothing while the target is silent. When audio starts, the console reloads once: the
+  Go plays one video stream at a time, and the audio connection would otherwise pause the console's
+  video ("Another video mode is playing"). There is no echo cancellation, so use headphones
+  when sending the microphone. The console's own WebRTC video modes and toolbar audio buttons stay
+  unavailable; the H.264/H.265 Direct modes work.
 - **macOS shortcuts:** Cmd+Q / Cmd+W go to the app (quit / close the console window), not the remote machine.
 - **Console tabs use Tauri's `unstable` multi-webview API.** On Windows/macOS each tab is a native
   webview positioned under the tab bar; on Linux, where WebKitGTK can't position child webviews,
@@ -336,6 +359,10 @@ line of their own and are used under the repository's default MPL-2.0).
 | [urlencoding](https://github.com/kornelski/rust_urlencoding) | MIT |
 | [keyring](https://github.com/open-source-cooperative/keyring-rs) | MIT / Apache-2.0 |
 | [RustCrypto](https://github.com/RustCrypto) `argon2`, `aes-gcm` | MIT / Apache-2.0 |
+| [webrtc-rs](https://github.com/webrtc-rs/webrtc) `webrtc`, `rtc` (Linux, NanoKVM Go audio) | MIT / Apache-2.0 |
+| [opus-rs](https://github.com/SpaceManiac/opus-rs) `opus` with [opusic-sys](https://github.com/DoumanAsh/opusic-sys), which compiles in [libopus](https://opus-codec.org/) (Xiph.Org and contributors) (Linux) | MIT / Apache-2.0; libopus: BSD-3-Clause |
+| [libpulse-binding](https://github.com/jnqnfe/pulse-binding-rust) (Linux; uses the system's libpulse, LGPL-2.1+) | MIT / Apache-2.0 |
+| [async-trait](https://github.com/dtolnay/async-trait), [bytes](https://github.com/tokio-rs/bytes) | MIT / Apache-2.0, MIT |
 | [tauri-plugin-dialog](https://github.com/tauri-apps/plugins-workspace) | MIT / Apache-2.0 |
 | [if-addrs](https://github.com/messense/if-addrs) | MIT / BSD-3-Clause |
 

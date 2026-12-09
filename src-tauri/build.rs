@@ -23,6 +23,8 @@ const COMMANDS: &[&str] = &[
     "close_tab",
     "open_window",
     "set_layout",
+    "audio_status",
+    "set_audio",
 ];
 
 fn main() {

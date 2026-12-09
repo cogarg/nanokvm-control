@@ -136,7 +136,7 @@ pub(crate) async fn login<T: Transport>(t: &mut T, password: Option<&str>) -> Re
         } else if types.contains(&1) {
             1
         } else if types.contains(&2) {
-            return Err("The VNC server asks for a password, but none is saved (Edit)".into());
+            return Err("The VNC server asks for a password, but none is saved (set it with the gear button on the device)".into());
         } else {
             return Err(format!(
                 "The VNC server only offers login methods the app doesn't support (types {types:?}); \
@@ -150,7 +150,7 @@ pub(crate) async fn login<T: Transport>(t: &mut T, password: Option<&str>) -> Re
             0 => return Err(format!("The VNC server refused the connection: {}", read_reason(t).await)),
             1 => 1,
             2 if password.is_some() => 2,
-            2 => return Err("The VNC server asks for a password, but none is saved (Edit)".into()),
+            2 => return Err("The VNC server asks for a password, but none is saved (set it with the gear button on the device)".into()),
             other => return Err(format!("Unsupported VNC login method {other}")),
         }
     };

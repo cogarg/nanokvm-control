@@ -97,7 +97,7 @@ impl Tls {
         match (&self.verifier.expected, self.seen()) {
             (Some(expected), Some(seen)) if *expected != seen => format!(
                 "The server's certificate has changed, so the app refused to connect. New fingerprint: {seen}. \
-                 If you expected this (e.g. a renewed certificate), use Edit > Forget certificate."
+                 If you expected this (e.g. a renewed certificate), use Forget certificate in its settings (gear button)."
             ),
             _ => err,
         }

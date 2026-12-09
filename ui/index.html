@@ -12,6 +12,7 @@
     <button id="home-tab" class="tab home" role="tab" aria-selected="true">Devices</button>
     <div id="tabs" class="tabs"></div>
     <div class="tabbar-tools">
+      <button id="audio-note" class="audio-note" title="Dismiss" hidden></button>
       <button id="tile-btn" class="tool" aria-pressed="false" title="Tile up to 4 open consoles side by side" aria-label="Tile consoles" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="7.5" height="6.5" rx="1"/><rect x="13" y="4.5" width="7.5" height="6.5" rx="1"/><rect x="3.5" y="13" width="7.5" height="6.5" rx="1"/><rect x="13" y="13" width="7.5" height="6.5" rx="1"/></svg>
       </button>
@@ -153,6 +154,10 @@
         <input name="restoreTabs" type="checkbox">
         Reopen the console tabs from last time when the app starts
       </label>
+      <label class="check">
+        <input name="compactList" type="checkbox">
+        Compact device list
+      </label>
       <div id="renderer-row" class="setting" hidden>
         <label class="check">
           <input name="compatRenderer" type="checkbox">
@@ -251,7 +256,9 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-8 8M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
         </button>
         <span class="spacer"></span>
-        <button class="ghost" data-action="edit">Edit</button>
+        <button class="ghost icon" data-action="edit" title="Edit device" aria-label="Edit device">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.04 9.71L21.38 9.94L21.38 14.06L19.04 14.29L18.59 15.36L20.09 17.18L17.18 20.09L15.36 18.59L14.29 19.04L14.06 21.38L9.94 21.38L9.71 19.04L8.64 18.59L6.82 20.09L3.91 17.18L5.41 15.36L4.96 14.29L2.62 14.06L2.62 9.94L4.96 9.71L5.41 8.64L3.91 6.82L6.82 3.91L8.64 5.41L9.71 4.96L9.94 2.62L14.06 2.62L14.29 4.96L15.36 5.41L17.18 3.91L20.09 6.82L18.59 8.64Z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
         <button class="ghost danger" data-action="delete">Delete</button>
       </div>
     </li>
@@ -260,10 +267,13 @@
   <template id="group-section">
     <section class="group-sec">
       <div class="pve-head">
+        <button class="ghost toggle" data-toggle aria-expanded="true"></button>
         <h2 class="name"></h2>
         <span class="pve-sub"></span>
         <span class="spacer"></span>
-        <button class="ghost" data-action="edit">Rename</button>
+        <button class="ghost icon" data-action="edit" title="Rename group" aria-label="Rename group">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.04 9.71L21.38 9.94L21.38 14.06L19.04 14.29L18.59 15.36L20.09 17.18L17.18 20.09L15.36 18.59L14.29 19.04L14.06 21.38L9.94 21.38L9.71 19.04L8.64 18.59L6.82 20.09L3.91 17.18L5.41 15.36L4.96 14.29L2.62 14.06L2.62 9.94L4.96 9.71L5.41 8.64L3.91 6.82L6.82 3.91L8.64 5.41L9.71 4.96L9.94 2.62L14.06 2.62L14.29 4.96L15.36 5.41L17.18 3.91L20.09 6.82L18.59 8.64Z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
         <button class="ghost danger" data-action="delete">Delete</button>
       </div>
       <p class="hint group-empty" hidden>No devices in this group yet. Pick it as the Group when you add or
@@ -275,13 +285,16 @@
   <template id="pve-section">
     <section class="pve">
       <div class="pve-head">
+        <button class="ghost toggle" data-toggle aria-expanded="true"></button>
         <span class="dot" data-status="unknown"></span>
         <h2 class="name"></h2>
         <span class="badge">Proxmox</span>
         <span class="pve-sub"></span>
         <span class="spacer"></span>
         <button class="ghost" data-action="refresh" title="Reload the list of VMs and containers">Refresh</button>
-        <button class="ghost" data-action="edit">Edit</button>
+        <button class="ghost icon" data-action="edit" title="Edit Proxmox server" aria-label="Edit Proxmox server">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.04 9.71L21.38 9.94L21.38 14.06L19.04 14.29L18.59 15.36L20.09 17.18L17.18 20.09L15.36 18.59L14.29 19.04L14.06 21.38L9.94 21.38L9.71 19.04L8.64 18.59L6.82 20.09L3.91 17.18L5.41 15.36L4.96 14.29L2.62 14.06L2.62 9.94L4.96 9.71L5.41 8.64L3.91 6.82L6.82 3.91L8.64 5.41L9.71 4.96L9.94 2.62L14.06 2.62L14.29 4.96L15.36 5.41L17.18 3.91L20.09 6.82L18.59 8.64Z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
         <button class="ghost danger" data-action="delete">Delete</button>
       </div>
       <p class="pve-cert"></p>
@@ -329,6 +342,12 @@
     <div class="tab console" role="tab" aria-selected="false">
       <span class="dot" data-status="unknown"></span>
       <span class="tab-name"></span>
+      <button class="tab-btn audio-btn" data-tab-action="speaker" aria-pressed="false" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="on" d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/><path class="off" d="M16 9.5l5 5M21 9.5l-5 5"/></svg>
+      </button>
+      <button class="tab-btn audio-btn" data-tab-action="mic" aria-pressed="false" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M6 11.5a6 6 0 0 0 12 0M12 17.5v3"/><path class="off" d="M4.5 4.5l15 15"/></svg>
+      </button>
       <button class="tab-btn" data-tab-action="popout" title="Open in new window" aria-label="Open in new window">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-8 8M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
       </button>

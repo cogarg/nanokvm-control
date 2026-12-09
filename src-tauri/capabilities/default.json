@@ -22,7 +22,9 @@
     "allow-show-tab",
     "allow-close-tab",
     "allow-open-window",
-    "allow-set-layout"
+    "allow-set-layout",
+    "allow-audio-status",
+    "allow-set-audio"
   ],
   "webviews": [
     "ui"
