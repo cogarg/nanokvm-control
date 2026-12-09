@@ -366,6 +366,16 @@ fn stream_watchdog_script(d: &Device) -> Option<String> {
     Some(include_str!("stream_watchdog.js").replace("__ORIGIN__", &origin))
 }
 
+/// Script for NanoKVM consoles: turns off the web UI's "use Chrome" notice (shown in any other
+/// browser, so in every console here) by setting the flag its own close button sets.
+fn nanokvm_notice_script(d: &Device) -> Option<String> {
+    let origin = serde_json::to_string(&d.url).ok()?;
+    Some(format!(
+        "(function () {{ if (window.top !== window || location.origin !== {origin}) return; \
+         try {{ localStorage.setItem('nano-kvm-skip-browser-notification', 'true'); }} catch (e) {{}} }})();"
+    ))
+}
+
 #[cfg(target_os = "linux")]
 /// Linux: with `NANOKVM_CONTROL_CONSOLE_LOG=1`, console pages' `console.*` messages go to stdout
 /// (for troubleshooting device web interfaces).
@@ -604,7 +614,10 @@ async fn console_spec(app: &AppHandle, state: &AppState, id: &str, label: &str) 
             }
             Ok(ConsoleSpec {
                 url: console_url(&d)?,
-                scripts: [autologin_script(&d, format), stream_watchdog_script(&d)].into_iter().flatten().collect(),
+                scripts: [autologin_script(&d, format), stream_watchdog_script(&d), nanokvm_notice_script(&d)]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
                 title: format!("{} — NanoKVM", d.name),
                 media_origin: Some(d.url.clone()),
                 pin: web_console_pin(&d),

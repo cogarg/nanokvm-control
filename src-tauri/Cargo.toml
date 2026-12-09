@@ -1,6 +1,6 @@
 [package]
 name = "nanokvm-control"
-version = "0.7.0"
+version = "0.7.1"
 description = "Desktop control center for Sipeed NanoKVM devices"
 edition = "2021"
 

@@ -17,8 +17,8 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 /// Key the original web UI encrypts passwords with (as in `crypto.rs`).
 const KEY_MARKER: &str = "nanokvm-sipeed-2024";
 /// Limits for reading the web UI's scripts.
-const MAX_FILES: usize = 64;
-const MAX_BYTES: usize = 24 * 1024 * 1024;
+const MAX_FILES: usize = 200;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PasswordFormat {
